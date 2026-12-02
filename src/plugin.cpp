@@ -5,8 +5,9 @@
 //
 // With the word file present it:
 //  - creates the shared block Local\d2r-testharness-block-<pid> and sets its magic first;
-//  - swaps a few USER32 entries in the import tables of the game image and D2RCore.dll. D2R asks these for the cursor,
-//    the keys and the focus, so the swap needs no game address and works on any build. It writes no game code;
+//  - swaps a few USER32 entries in the import tables of the game image, the plugins and, up to loader 1.3.x, D2RCore.dll
+//    (1.4.0 ends the game on any write there). D2R asks these for the cursor, the keys and the focus, so the swap needs no
+//    game address and works on any build. It writes no game code;
 //  - answers those calls from the block, and always reports the game window as focused, so a slot works behind others;
 //  - mutes this game's own audio sessions (Windows volume mixer), so a test run is silent; other programs are untouched;
 //  - runs console lines from the block on the UI thread (D2RCore's ExecuteConsoleCommand) and appends what happened to
@@ -84,6 +85,10 @@ int g_patchedEntries = 0;
 int g_commands = 0;
 int g_mutedSessions = 0;
 uintptr_t g_exeBase = 0;
+// Loader 1.4.0 ends the game on any write into D2RCore.dll (its integrity watcher). D2RCore reads no cursor, mouse button or
+// modifier there (only its own console's Esc, Tab, Up, Down and the foreground), so its import table is swapped up to 1.3.x only.
+bool g_swapCore = false;
+const char* g_route = "none";
 
 struct Patch {
 	void** slot;
@@ -265,7 +270,7 @@ void SwapEverywhere(uintptr_t exeBase, Swap* swaps, int count) noexcept {
 	}
 	SwapInModule(exeBase, swaps, count);
 	const HMODULE core = GetModuleHandleW(L"D2RCore.dll");
-	if (core != nullptr) {
+	if (core != nullptr && g_swapCore) {
 		SwapInModule(reinterpret_cast<uintptr_t>(core), swaps, count);
 	}
 	HMODULE modules[512];
@@ -276,7 +281,7 @@ void SwapEverywhere(uintptr_t exeBase, Swap* swaps, int count) noexcept {
 		const size_t folderLength = std::wcslen(root);
 		for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < 512; ++i) {
 			wchar_t path[MAX_PATH];
-			if (modules[i] != self && GetModuleFileNameW(modules[i], path, MAX_PATH) != 0 && _wcsnicmp(path, root, folderLength) == 0 &&
+			if (modules[i] != self && modules[i] != core && GetModuleFileNameW(modules[i], path, MAX_PATH) != 0 && _wcsnicmp(path, root, folderLength) == 0 &&
 			    path[folderLength] == L'\\') {
 				const int before = g_patchCount;
 				SwapInModule(reinterpret_cast<uintptr_t>(modules[i]), swaps, count);
@@ -547,6 +552,7 @@ auto StatusCommand(D2R::Game::Client*, const D2RL::ConsoleCommandContext* comman
 	pad::Describe(line, sizeof(line));
 	command->plugin->WriteConsoleMessage(line);
 	plog::Info("%s", line);
+	plog::Info("input route: %s", g_route);
 	plog::Info("calls: cursor %u, physical %u, key %u, async key %u, foreground %u, active %u, focus %u", g_calls[0].load(), g_calls[1].load(), g_calls[2].load(),
 	           g_calls[3].load(), g_calls[4].load(), g_calls[5].load(), g_calls[6].load());
 	return D2RL::ConsoleCommandResult::Handled;
@@ -599,6 +605,13 @@ auto Start(const D2RL::PluginContext* context, char* report, size_t size) noexce
 	if (core != nullptr) {
 		g_execute = reinterpret_cast<ExecuteConsoleCommandFn>(GetProcAddress(core, MAKEINTRESOURCEA(D2RL::CoreExports::ExecuteConsoleCommandInfo.ordinal)));
 	}
+	const auto version = core != nullptr ? reinterpret_cast<D2RL::CoreExports::VersionFn>(GetProcAddress(core, MAKEINTRESOURCEA(D2RL::CoreExports::VersionInfo.ordinal))) : nullptr;
+	const char* loader = version != nullptr ? version() : nullptr;
+	int major = 0, minor = 0;
+	// An unknown version gets the route that writes nothing into D2RCore.
+	g_swapCore = loader != nullptr && sscanf_s(loader, "%d.%d", &major, &minor) == 2 && (major < 1 || (major == 1 && minor < 4));
+	g_route = g_swapCore ? "import tables of the game image, D2RCore.dll and plugins" : "import tables of the game image and plugins, D2RCore.dll untouched";
+	plog::Info("input route: %s (loader %s)", g_route, loader != nullptr ? loader : "unknown");
 	pad::Init(folder);
 	pad::Poll();
 	g_exeBase = context->exeBase;

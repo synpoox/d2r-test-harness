@@ -10,8 +10,10 @@ lines in a game slot without the real mouse or keyboard.
 
 It stays idle unless `d2r-testharness.txt` sits next to the DLL (`game_ctl.py harness on` creates it). When on, it:
 
-- answers the game's cursor, key and focus queries by swapping USER32 entries in the import tables of the game image
-  and `D2RCore.dll`, so it uses no game addresses and needs no update for a new build;
+- answers the game's cursor, key and focus queries by swapping USER32 entries in the import tables of the game image,
+  the plugins and, up to loader 1.3.x, `D2RCore.dll`, so it uses no game addresses and needs no update for a new build.
+  Loader 1.4.0 ends the game on any write into `D2RCore.dll`, so there the harness leaves it untouched; D2RCore reads no
+  cursor, mouse button or modifier (only its own console keys and the foreground). The plugin log names the route at load;
 - runs console lines on the UI thread and appends each line and `handled` or `refused` to
   `d2r-testharness-console.txt`. A command's own output goes to that plugin's log, not to this file;
 - feeds a [virtual pad and held keys](#virtual-pad-and-held-keys) from a state file;
