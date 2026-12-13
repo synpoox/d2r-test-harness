@@ -21,6 +21,9 @@ add_library(test_harness SHARED
 	src/test-harness.rc
 )
 target_link_libraries(test_harness PRIVATE D2RLPlugin::D2RLPlugin user32 ole32)
+add_executable(test_background_cursor EXCLUDE_FROM_ALL tests/background_cursor.cpp)
+target_compile_features(test_background_cursor PRIVATE cxx_std_20)
+target_link_libraries(test_background_cursor PRIVATE user32)
 set_target_properties(test_harness PROPERTIES OUTPUT_NAME "test-harness")
 if(MSVC)
 	target_compile_options(test_harness PRIVATE /W4 /permissive- /EHsc /utf-8)

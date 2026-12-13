@@ -48,8 +48,16 @@ XInput function; the plugin log lists input-related modules as they load. Tests:
 
 Last device wins: while the harness cursor is active (after any `game_ctl click`), D2R's controller menus ignore the pad,
 because the pinned virtual cursor keeps hover focus. So when the pad file changes after the last cursor or button change in
-the harness block, `GetCursorPos` answers with the real cursor again; the next click takes the virtual cursor back. No
-`release` is needed between a click and pad input. `XInputGetKeystroke` stays empty: D2R's menus do not read it.
+the harness block, the background game reads its own controller cursor. It starts outside the client until the game
+positions it. The next virtual mouse action takes over without a `release`. Disconnecting the pad clears its point.
+`XInputGetKeystroke` stays empty because D2R's menus do not read it.
+
+With the harness on, only the game image gets the two additional USER32 swaps. While the game is in the background,
+`SetCursorPos` leaves the desktop alone and `SetCapture` takes no mouse capture. This also covers transitions before
+the first click and after disconnect. A foreground game uses Windows for both calls only when the virtual mouse
+is inactive and the scripted pad is disconnected. Run `testharness` to log counts
+of blocked requests. To check in an offline slot, open inventory with START, switch to skills with RT and move between
+tooltips with the D-pad. Verify that another app keeps focus and mouse control, then test a virtual click, I, and pad off.
 
 Open the inventory with START (BACK is the automap, Y a skill slot). Empty grid cells show no highlight, so read the footer
 hints and tooltips to see where focus is.
@@ -63,6 +71,9 @@ can be missed. The caller must hold the slot lock, as for every other harness co
 ```powershell
 git clone --recurse-submodules <this repository>
 powershell -ExecutionPolicy Bypass -File build.ps1
+cmake --build build --config Release --target test_background_cursor
+build\Release\test_background_cursor.exe
+python -B -m unittest discover -s tests
 ```
 
 The output is `build\Release\test-harness.dll`. Copy it to `<slot>\d2rloader\plugins\`.
