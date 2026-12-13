@@ -18,6 +18,7 @@
 #include <D2RLPlugin/core_exports.h>
 #include <D2RLPlugin/threads.h>
 
+#include "background_cursor.h"
 #include "crash_guard.h"
 #include "log.h"
 #include "pad.h"
@@ -129,13 +130,23 @@ decltype(&GetForegroundWindow) g_realForeground = nullptr;
 decltype(&GetActiveWindow) g_realActive = nullptr;
 decltype(&GetFocus) g_realFocus = nullptr;
 
-// The device used last wins, as for a player: a pad change after the last harness mouse input hands the cursor back to the real
-// one, otherwise the pinned virtual point keeps D2R in mouse UI and pad focus never moves.
+// The last device wins. A pinned mouse hover prevents controller navigation.
 std::atomic<ULONGLONG> g_mouseTick{0};
+harness::BackgroundCursor g_padCursor;
+
+auto PadOwnsCursor() noexcept -> bool {
+	return pad::Connected() && pad::ChangedTick() > g_mouseTick.load();
+}
 
 auto VirtualCursor(LPPOINT point) noexcept -> bool {
 	const HWND window = g_window.load();
-	if (point == nullptr || window == nullptr || !Active() || (pad::Connected() && pad::ChangedTick() > g_mouseTick.load())) {
+	if (point == nullptr || window == nullptr) {
+		return false;
+	}
+	if (PadOwnsCursor()) {
+		return g_padCursor.read(window, point);
+	}
+	if (!Active()) {
 		return false;
 	}
 	POINT p {g_block[IdxX], g_block[IdxY]};
@@ -195,6 +206,35 @@ auto WINAPI HookFocus() -> HWND {
 // Windows would report the real mouse leaving the game window, which ends hover for the virtual cursor.
 auto WINAPI HookTrackMouse(LPTRACKMOUSEEVENT) -> BOOL {
 	return TRUE;
+}
+
+// Only the game image gets these two swaps. The harness's own USER32 imports still
+// see the desktop, even though HookForeground tells the game it has focus.
+// A pad can connect before the first click and the game can warp on disconnect,
+// so neither Active() nor the current pad file is a safe guard here.
+auto AllowDesktopMouse() noexcept -> bool {
+	return harness::AllowDesktopMouse(g_window.load(), GetForegroundWindow(), Active(), pad::Connected());
+}
+
+std::atomic<uint32_t> g_blockedWarps{0}, g_blockedCaptures{0};
+
+auto WINAPI HookSetCursorPos(int x, int y) -> BOOL {
+	if (AllowDesktopMouse()) {
+		return SetCursorPos(x, y);
+	}
+	++g_blockedWarps;
+	if (PadOwnsCursor()) {
+		g_padCursor.move(x, y);
+	}
+	return TRUE;
+}
+
+auto WINAPI HookSetCapture(HWND window) -> HWND {
+	if (AllowDesktopMouse()) {
+		return SetCapture(window);
+	}
+	++g_blockedCaptures;
+	return nullptr;
 }
 
 // --- Import tables -------------------------------------------------------------------------------------------------
@@ -268,6 +308,11 @@ void SwapEverywhere(uintptr_t exeBase, Swap* swaps, int count) noexcept {
 			*slash = L'\0';
 		}
 	}
+	Swap gameOnly[] = {
+		{"SetCursorPos", reinterpret_cast<void*>(&SetCursorPos), reinterpret_cast<void*>(&HookSetCursorPos)},
+		{"SetCapture", reinterpret_cast<void*>(&SetCapture), reinterpret_cast<void*>(&HookSetCapture)},
+	};
+	SwapInModule(exeBase, gameOnly, 2);
 	SwapInModule(exeBase, swaps, count);
 	const HMODULE core = GetModuleHandleW(L"D2RCore.dll");
 	if (core != nullptr && g_swapCore) {
@@ -281,7 +326,8 @@ void SwapEverywhere(uintptr_t exeBase, Swap* swaps, int count) noexcept {
 		const size_t folderLength = std::wcslen(root);
 		for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < 512; ++i) {
 			wchar_t path[MAX_PATH];
-			if (modules[i] != self && modules[i] != core && GetModuleFileNameW(modules[i], path, MAX_PATH) != 0 && _wcsnicmp(path, root, folderLength) == 0 &&
+			if (modules[i] != self && modules[i] != core && reinterpret_cast<uintptr_t>(modules[i]) != exeBase &&
+			    GetModuleFileNameW(modules[i], path, MAX_PATH) != 0 && _wcsnicmp(path, root, folderLength) == 0 &&
 			    path[folderLength] == L'\\') {
 				const int before = g_patchCount;
 				SwapInModule(reinterpret_cast<uintptr_t>(modules[i]), swaps, count);
@@ -495,11 +541,16 @@ auto WINAPI Worker(LPVOID) -> DWORD {
 	int untilScan = 0;
 	int32_t lastMouse[3] = {};
 	while (WaitForSingleObject(g_stop, PollMs) == WAIT_TIMEOUT) {
+		const bool hadPad = pad::Connected();
 		pad::Poll();
+		if (hadPad && !pad::Connected()) {
+			g_padCursor.reset();
+		}
 		const int32_t mouse[3] = {g_block[IdxX], g_block[IdxY], g_block[IdxButtons]};
 		if (std::memcmp(mouse, lastMouse, sizeof(mouse)) != 0) {
 			std::memcpy(lastMouse, mouse, sizeof(mouse));
 			g_mouseTick.store(GetTickCount64());
+			g_padCursor.reset();
 		}
 		if (--untilScan <= 0) {
 			untilScan = RescanPolls;
@@ -553,6 +604,7 @@ auto StatusCommand(D2R::Game::Client*, const D2RL::ConsoleCommandContext* comman
 	command->plugin->WriteConsoleMessage(line);
 	plog::Info("%s", line);
 	plog::Info("input route: %s", g_route);
+	plog::Info("game requests blocked: cursor moves %u, captures %u", g_blockedWarps.load(), g_blockedCaptures.load());
 	plog::Info("calls: cursor %u, physical %u, key %u, async key %u, foreground %u, active %u, focus %u", g_calls[0].load(), g_calls[1].load(), g_calls[2].load(),
 	           g_calls[3].load(), g_calls[4].load(), g_calls[5].load(), g_calls[6].load());
 	return D2RL::ConsoleCommandResult::Handled;
